@@ -16,6 +16,9 @@ USGS_URL = "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_day.ge
 GDELT_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
+# Serialize scheduled and manual collection runs in this API process.
+_COLLECTION_LOCK = asyncio.Lock()
+
 SRI_LANKA_CITIES = [
     {"name": "Colombo", "lat": 6.9271, "lon": 79.8612},
     {"name": "Galle", "lat": 6.0535, "lon": 80.2210},
@@ -86,17 +89,53 @@ async def _collect_usgs(db: Session, client: httpx.AsyncClient):
         return {"source": name, "status": "success", "new_records": added}
     except Exception as exc:
         db.rollback()
-        _log_run(db, name, "error", 0, str(exc)[:1000])
-        return {"source": name, "status": "error", "new_records": 0, "error": str(exc)}
-
-async def _collect_gdelt(db: Session, client: httpx.AsyncClient, query: str,
+        _log_run(db, name, "error", 0, sasync def _collect_gdelt(db: Session, client: httpx.AsyncClient, query: str,
                          name: str, country_code: str | None):
     params = {"query": query, "mode": "ArtList", "format": "json",
               "maxrecords": "25", "timespan": "24h", "sort": "DateDesc"}
     try:
-        response = await client.get(GDELT_URL, params=params)
-        response.raise_for_status()
-        articles = (response.json() or {}).get("articles") or []
+        response = None
+        # GDELT may return non-JSON text for throttling or transient failures.
+        for attempt in range(3):
+            response = await client.get(GDELT_URL, params=params)
+            if response.status_code == 429 or response.status_code >= 500:
+                if attempt < 2:
+                    retry_after = response.headers.get("Retry-After")
+                    try:
+                        delay = max(5, min(30, int(retry_after))) if retry_after else (8 * (attempt + 1))
+                    except ValueError:
+                        delay = 8 * (attempt + 1)
+                    await asyncio.sleep(delay)
+                    continue
+            break
+
+        if response is None:
+            raise RuntimeError("GDELT request did not return a response")
+        if response.is_error:
+            body = (response.text or "").strip()
+            raise RuntimeError(
+                f"GDELT HTTP {response.status_code}; "
+                f"Content-Type={response.headers.get('content-type', 'unknown')}; "
+                f"Retry-After={response.headers.get('Retry-After', 'not supplied')}; "
+                f"Response={(body[:700] if body else '(empty response body)')}"
+            )
+
+        body = (response.text or "").strip()
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise RuntimeError(
+                f"GDELT returned non-JSON data; HTTP {response.status_code}; "
+                f"Content-Type={response.headers.get('content-type', 'unknown')}; "
+                f"Response={(body[:700] if body else '(empty response body)')}"
+            ) from exc
+
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"GDELT returned unexpected JSON type: {type(payload).__name__}")
+        articles = payload.get("articles") or []
+        if not isinstance(articles, list):
+            raise RuntimeError(f"GDELT response has no articles list: {str(payload)[:700]}")
+
         added = 0
         for article in articles:
             url = article.get("url")
@@ -105,8 +144,10 @@ async def _collect_gdelt(db: Session, client: httpx.AsyncClient, query: str,
             published = None
             if article.get("seendate"):
                 try:
-                    published = datetime.strptime(article["seendate"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-                except ValueError:
+                    published = datetime.strptime(
+                        article["seendate"], "%Y%m%dT%H%M%SZ"
+                    ).replace(tzinfo=timezone.utc)
+                except (ValueError, TypeError):
                     pass
             domain = article.get("domain")
             added += int(_save_event(
@@ -120,10 +161,15 @@ async def _collect_gdelt(db: Session, client: httpx.AsyncClient, query: str,
                               "language": article.get("language"), "query": query},
             ))
         _log_run(db, name, "success", added)
-        return {"source": name, "status": "success", "new_records": added, "feed_records": len(articles)}
+        return {"source": name, "status": "success", "new_records": added,
+                "feed_records": len(articles), "error": None}
     except Exception as exc:
         db.rollback()
-        _log_run(db, name, "error", 0, str(exc)[:1000])
+        detail = f"{type(exc).__name__}: {exc}"
+        _log_run(db, name, "error", 0, detail[:1000])
+        return {"source": name, "status": "error", "new_records": 0,
+                "feed_records": 0, "error": detail[:1000]}
+tr(exc)[:1000])
         return {"source": name, "status": "error", "new_records": 0, "error": str(exc)}
 
 async def _collect_weather(db: Session, client: httpx.AsyncClient, city: dict):
@@ -162,27 +208,36 @@ async def _collect_weather(db: Session, client: httpx.AsyncClient, city: dict):
         return {"source": name, "status": "success", "new_records": added}
     except Exception as exc:
         db.rollback()
-        _log_run(db, name, "error", 0, str(exc)[:1000])
-        return {"source": name, "status": "error", "new_records": 0, "error": str(exc)}
-
-async def collect_all(db: Session):
-    timeout = httpx.Timeout(20.0, connect=10.0)
-    headers = {"User-Agent": "GFI-Global-Future-Intelligence/1.1"}
-    results = []
-    async with httpx.AsyncClient(timeout=timeout, headers=headers, follow_redirects=True) as client:
-        results.append(await _collect_usgs(db, client))
-        results.append(await _collect_gdelt(
-            db, client, "(crisis OR disaster OR conflict OR election OR economy OR outbreak)",
-            "GDELT Global News", None))
-        await asyncio.sleep(5)
-        results.append(await _collect_gdelt(
-            db, client, '(Sri Lanka OR Ceylon) (economy OR weather OR flood OR landslide OR politics OR energy)',
-            "GDELT Sri Lanka News", "LK"))
-        for city in SRI_LANKA_CITIES:
-            results.append(await _collect_weather(db, client, city))
-    return {
-        "completed_at": datetime.now(timezone.utc).isoformat(),
-        "sources_attempted": len(results),
-        "new_records": sum(item.get("new_records", 0) for item in results),
-        "results": results,
-    }
+        _log_run(db, name, "error", 0, sasync def collect_all(db: Session):
+    # Scheduled startup collection and manual API calls must not overlap.
+    async with _COLLECTION_LOCK:
+        timeout = httpx.Timeout(30.0, connect=12.0)
+        headers = {
+            "User-Agent": "GFI-Global-Future-Intelligence/1.1 (public-data-collector)",
+            "Accept": "application/json",
+        }
+        results = []
+        async with httpx.AsyncClient(
+            timeout=timeout, headers=headers, follow_redirects=True
+        ) as client:
+            results.append(await _collect_usgs(db, client))
+            results.append(await _collect_gdelt(
+                db, client,
+                "(crisis OR disaster OR conflict OR election OR economy OR outbreak)",
+                "GDELT Global News", None,
+            ))
+            # Keep requests to the public GDELT endpoint separated.
+            await asyncio.sleep(8)
+            results.append(await _collect_gdelt(
+                db, client,
+                '"Sri Lanka" (economy OR weather OR flood OR landslide OR politics OR energy)',
+                "GDELT Sri Lanka News", "LK",
+            ))
+            for city in SRI_LANKA_CITIES:
+                results.append(await _collect_weather(db, client, city))
+        return {
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "sources_attempted": len(results),
+            "new_records": sum(item.get("new_records", 0) for item in results),
+            "results": results,
+        }
