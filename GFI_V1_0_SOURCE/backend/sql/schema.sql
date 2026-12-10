@@ -110,3 +110,15 @@ CREATE TABLE IF NOT EXISTS gfi_audit_logs (
   details JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+
+CREATE TABLE IF NOT EXISTS gfi_source_runs (
+  id BIGSERIAL PRIMARY KEY,
+  source_name VARCHAR(160) NOT NULL,
+  status VARCHAR(20) NOT NULL,
+  records_ingested INTEGER NOT NULL DEFAULT 0,
+  error_message TEXT,
+  checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_gfi_source_runs_name_time
+  ON gfi_source_runs(source_name, checked_at DESC);
