@@ -1,0 +1,72 @@
+
+name: GFI V1.0 Build APK and EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Generate Android project
+        working-directory: GFI_V1_0_SOURCE/frontend
+        run: flutter create --platforms=android,windows .
+
+      - name: Install dependencies
+        working-directory: GFI_V1_0_SOURCE/frontend
+        run: flutter pub get
+
+      - name: Build APK
+        working-directory: GFI_V1_0_SOURCE/frontend
+        run: flutter build apk --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GFI-Android-APK
+          path: GFI_V1_0_SOURCE/frontend/build/app/outputs/flutter-apk/app-release.apk
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Generate Windows project
+        working-directory: GFI_V1_0_SOURCE/frontend
+        run: flutter create --platforms=android,windows .
+
+      - name: Install dependencies
+        working-directory: GFI_V1_0_SOURCE/frontend
+        run: flutter pub get
+
+      - name: Build EXE
+        working-directory: GFI_V1_0_SOURCE/frontend
+        run: flutter build windows --release
+
+      - name: Package Windows files
+        shell: pwsh
+        run: Compress-Archive -Path "GFI_V1_0_SOURCE/frontend/build/windows/x64/runner/Release/*" -DestinationPath "GFI-Windows-EXE.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GFI-Windows-EXE
+          path: GFI-Windows-EXE.zip
