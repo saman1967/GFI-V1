@@ -51,3 +51,13 @@ class Alert(Base):
     message: Mapped[str] = mapped_column(Text)
     is_official: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class SourceRun(Base):
+    __tablename__ = "gfi_source_runs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source_name: Mapped[str] = mapped_column(String(160), index=True)
+    status: Mapped[str] = mapped_column(String(20), index=True)
+    records_ingested: Mapped[int] = mapped_column(Integer, default=0)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    checked_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now())
